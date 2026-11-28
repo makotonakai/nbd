@@ -22,3 +22,8 @@ var (
     RequestKindFlush     = []byte{0x00, 0x03}
     ResponsePrefix       = []byte{0x67, 0x44, 0x66, 0x98}
 )
+
+// Error codes for transmission replies (errno values, per the NBD spec).
+const (
+    ErrorIO uint32 = 5 // NBD_EIO
+)

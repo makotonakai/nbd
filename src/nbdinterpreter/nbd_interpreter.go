@@ -183,6 +183,17 @@ func (ni *NBDInterpreter) SendTransmissionResponse(handle, data []byte) error {
     return writeFull(ni.Cxn, response)
 }
 
+// SendTransmissionError replies with a non-zero error code and no payload,
+// so the client fails the request instead of waiting for a reply forever.
+func (ni *NBDInterpreter) SendTransmissionError(handle []byte, code uint32) error {
+    response := make([]byte, 0, 16)
+    response = append(response, constants.ResponsePrefix...)
+    response = binary.BigEndian.AppendUint32(response, code)
+    response = append(response, handle...)
+
+    return writeFull(ni.Cxn, response)
+}
+
 func writeFull(w io.Writer, data []byte) error {
     for len(data) > 0 {
         n, err := w.Write(data)
