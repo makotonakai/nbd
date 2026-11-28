@@ -2,16 +2,31 @@ package main
 
 import (
     "bytes"
+    "errors"
     "fmt"
     "io"
+    "log"
     "net"
     "os"
+    "strings"
+    "time"
 
+    "github.com/hashicorp/raft"
     "github.com/makotonakai/nbd/constants"
     "github.com/makotonakai/nbd/nbdinterpreter"
+    "github.com/makotonakai/nbd/repl"
 )
 
-func HandleConnection(cxn net.Conn, device *os.File) {
+const RaftPort = "2001"
+
+// BlockDevice is satisfied by both *os.File and *repl.ReplBlocks.
+type BlockDevice interface {
+    io.ReaderAt
+    io.WriterAt
+    Sync() error
+}
+
+func HandleConnection(cxn net.Conn, device BlockDevice) {
     defer cxn.Close()
 
     ni, err := nbdinterpreter.NewNBDInterpreter(cxn)
@@ -56,7 +71,13 @@ func HandleConnection(cxn net.Conn, device *os.File) {
             data := make([]byte, req.Length)
             if _, err := device.ReadAt(data, int64(req.Offset)); err != nil {
                 fmt.Println("Read failed:", err)
-                return
+                if err := ni.SendTransmissionError(
+                    req.Handle, constants.ErrorIO,
+                ); err != nil {
+                    fmt.Println("Error response failed:", err)
+                    return
+                }
+                continue
             }
 
             if err := ni.SendTransmissionResponse(
@@ -71,7 +92,13 @@ func HandleConnection(cxn net.Conn, device *os.File) {
 
             if _, err := device.WriteAt(req.Data, int64(req.Offset)); err != nil {
                 fmt.Println("Write failed:", err)
-                return
+                if err := ni.SendTransmissionError(
+                    req.Handle, constants.ErrorIO,
+                ); err != nil {
+                    fmt.Println("Error response failed:", err)
+                    return
+                }
+                continue
             }
 
             if err := ni.SendTransmissionResponse(
@@ -86,7 +113,13 @@ func HandleConnection(cxn net.Conn, device *os.File) {
 
             if err := device.Sync(); err != nil {
                 fmt.Println("Flush failed:", err)
-                return
+                if err := ni.SendTransmissionError(
+                    req.Handle, constants.ErrorIO,
+                ); err != nil {
+                    fmt.Println("Error response failed:", err)
+                    return
+                }
+                continue
             }
 
             if err := ni.SendTransmissionResponse(
@@ -106,37 +139,110 @@ func HandleConnection(cxn net.Conn, device *os.File) {
     }
 }
 
+// NewRaft is the Go counterpart of PySyncObj's
+// SyncObj(self_address, peer_addresses, consumers=[...]).
+func NewRaft(fsm raft.FSM, self string, peers []string) (*raft.Raft, error) {
+    config := raft.DefaultConfig()
+    config.LocalID = raft.ServerID(self)
+
+    advertise, err := net.ResolveTCPAddr("tcp", self)
+    if err != nil {
+        return nil, err
+    }
+
+    transport, err := raft.NewTCPTransport(
+        "0.0.0.0:"+RaftPort, advertise, 3, 10*time.Second, os.Stderr,
+    )
+    if err != nil {
+        return nil, err
+    }
+
+    // In-memory log and snapshots, like PySyncObj's defaults.
+    store := raft.NewInmemStore()
+    snapshots := raft.NewInmemSnapshotStore()
+
+    r, err := raft.NewRaft(config, fsm, store, store, snapshots, transport)
+    if err != nil {
+        return nil, err
+    }
+
+    // Every node bootstraps with the same membership, which raft allows.
+    servers := []raft.Server{{ID: config.LocalID, Address: raft.ServerAddress(self)}}
+    for _, peer := range peers {
+        servers = append(servers, raft.Server{
+            ID:      raft.ServerID(peer),
+            Address: raft.ServerAddress(peer),
+        })
+    }
+
+    err = r.BootstrapCluster(raft.Configuration{Servers: servers}).Error()
+    if err != nil && !errors.Is(err, raft.ErrCantBootstrap) {
+        return nil, err
+    }
+
+    return r, nil
+}
+
 func main() {
+    // The log package writes to stderr by default, which compose shows.
+    var peers []string
+    if np, exist := os.LookupEnv("NBDD_PEERS"); exist {
+        peers = strings.Split(np, ",")
+    }
+
     listener, err := net.Listen("tcp", ":2000")
     if err != nil {
-        fmt.Println("Server start error:", err)
-        return
+        log.Fatalln("Server start error:", err)
     }
     defer listener.Close()
 
-    // One fixed-size file-backed device.
-    device, err := os.OpenFile(constants.DefaultDevicePath, os.O_RDWR|os.O_CREATE, 0644)
-    if err != nil {
-        fmt.Println("Device open error:", err)
-        return
-    }
-    defer device.Close()
+    var device BlockDevice
 
-    // Grow or shrink the file to the advertised export size.
-    if err := device.Truncate(constants.DefaultDeviceSize); err != nil {
-        fmt.Println("Device resize error:", err)
-        return
+    if peers != nil {
+        state := repl.NewNBDDState(make([]byte, constants.DefaultDeviceSize), nil)
+
+        self := net.JoinHostPort(os.Getenv("NBDD_HOSTNAME"), RaftPort)
+        peerAddresses := make([]string, len(peers))
+        for i, peer := range peers {
+            peerAddresses[i] = net.JoinHostPort(peer, RaftPort)
+        }
+
+        r, err := NewRaft(state, self, peerAddresses)
+        if err != nil {
+            log.Fatalln("Raft start error:", err)
+        }
+        state.AttachRaft(r)
+
+        device = repl.NewReplBlocks(state)
+    } else {
+        // One fixed-size file-backed device.
+        file, err := os.OpenFile(constants.DefaultDevicePath, os.O_RDWR|os.O_CREATE, 0644)
+        if err != nil {
+            log.Fatalln("Device open error:", err)
+        }
+        defer file.Close()
+
+        // Grow or shrink the file to the advertised export size.
+        if err := file.Truncate(constants.DefaultDeviceSize); err != nil {
+            log.Fatalln("Device resize error:", err)
+        }
+
+        device = file
     }
 
-    fmt.Println("NBD server starting...")
+    log.Printf("NBD server starting with peers %v...", peers)
 
     for {
         conn, err := listener.Accept()
         if err != nil {
-            fmt.Println("Connection error:", err)
+            log.Println("Connection error:", err)
             continue
         }
 
-        go HandleConnection(conn, device)
+        go func() {
+            log.Printf("Connection accepted from client %s", conn.RemoteAddr())
+            HandleConnection(conn, device)
+            log.Printf("Connection closed by client %s", conn.RemoteAddr())
+        }()
     }
 }
