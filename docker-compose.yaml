@@ -1,6 +1,15 @@
+x-server: &server
+  build:
+    context: .
+    dockerfile: Dockerfile.server
+  volumes:
+    - export:/export
+  networks:
+    - network
+
 services:
   client:
-    build: 
+    build:
       context: .
       dockerfile: Dockerfile.client
     privileged: true
@@ -9,16 +18,23 @@ services:
       - /dev:/dev
     networks:
       - network
-  server:
-    build: 
-      context: .
-      dockerfile: Dockerfile.server
+  server1:
+    <<: *server
     ports:
       - "2000:2000"
-    volumes:
-      - export:/export
-    networks:
-      - network
+    environment:
+      NBDD_HOSTNAME: server1
+      NBDD_PEERS: server2,server3
+  server2:
+    <<: *server
+    environment:
+      NBDD_HOSTNAME: server2
+      NBDD_PEERS: server1,server3
+  server3:
+    <<: *server
+    environment:
+      NBDD_HOSTNAME: server3
+      NBDD_PEERS: server1,server2
 
 networks:
   network:
