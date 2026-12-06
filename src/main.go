@@ -7,6 +7,7 @@ import (
     "io"
     "log"
     "net"
+    "net/http"
     "os"
     "strings"
     "time"
@@ -18,6 +19,9 @@ import (
 )
 
 const RaftPort = "2001"
+
+// ForwardPort serves writes that followers forward to the leader.
+const ForwardPort = "2002"
 
 // BlockDevice is satisfied by both *os.File and *repl.ReplBlocks.
 type BlockDevice interface {
@@ -128,7 +132,7 @@ func HandleConnection(cxn net.Conn, device BlockDevice) {
                 fmt.Println("Flush response failed:", err)
                 return
             }
-
+            
         case bytes.Equal(req.Kind, constants.RequestKindClose):
             return
 
@@ -211,7 +215,12 @@ func main() {
         if err != nil {
             log.Fatalln("Raft start error:", err)
         }
-        state.AttachRaft(r)
+        state.AttachRaft(r, ForwardPort)
+
+        go func() {
+            log.Fatalln("Forwarding server error:",
+                http.ListenAndServe(":"+ForwardPort, state.ForwardHandler()))
+        }()
 
         device = repl.NewReplBlocks(state)
     } else {

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"sync"
 	"time"
 
@@ -14,6 +16,8 @@ import (
 )
 
 const ChunkSize = 1 << 12 // 4096 bytes
+
+const ApplyTimeout = 10 * time.Second
 
 // ------------------------------------------------------------
 // Replicated commands
@@ -55,7 +59,8 @@ type NBDDState struct {
 	blocks  []byte
 	volumes []string
 
-	raft *raft.Raft
+	raft        *raft.Raft
+	forwardPort string
 }
 
 func NewNBDDState(
@@ -69,8 +74,10 @@ func NewNBDDState(
 }
 
 // AttachRaft attaches the Raft instance after raft.NewRaft().
-func (s *NBDDState) AttachRaft(r *raft.Raft) {
+// forwardPort is the port every node serves ForwardHandler on.
+func (s *NBDDState) AttachRaft(r *raft.Raft, forwardPort string) {
 	s.raft = r
+	s.forwardPort = forwardPort
 }
 
 // Apply implements raft.FSM.
@@ -157,19 +164,155 @@ func (s *NBDDState) submit(cmd Command) error {
 		return nil
 	}
 
-	future := s.raft.Apply(payload, 10*time.Second)
+	return s.apply([][]byte{payload})
+}
 
-	if err := future.Error(); err != nil {
+// apply commits payloads through the leader, in order.
+// An empty batch acts as a barrier for everything submitted before it.
+func (s *NBDDState) apply(payloads [][]byte) error {
+	if s.raft.State() == raft.Leader {
+		_, err := s.applyLocal(payloads)
 		return err
 	}
 
-	if response := future.Response(); response != nil {
-		if err, ok := response.(error); ok {
-			return err
+	// Followers forward to the leader, then wait until they have applied
+	// the write themselves, so a read on this node sees it.
+	index, err := s.forward(payloads)
+	if err != nil {
+		return err
+	}
+
+	return s.waitApplied(index)
+}
+
+// applyLocal submits every payload before waiting on any of them, and
+// returns the log index the caller must reach to observe the result.
+func (s *NBDDState) applyLocal(payloads [][]byte) (uint64, error) {
+	if len(payloads) == 0 {
+		if err := s.raft.Barrier(ApplyTimeout).Error(); err != nil {
+			return 0, err
+		}
+		return s.raft.AppliedIndex(), nil
+	}
+
+	futures := make([]raft.ApplyFuture, 0, len(payloads))
+
+	for _, payload := range payloads {
+		futures = append(futures, s.raft.Apply(payload, ApplyTimeout))
+	}
+
+	var firstErr error
+	var lastIndex uint64
+
+	for _, future := range futures {
+		if err := future.Error(); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+
+		lastIndex = future.Index()
+
+		if response := future.Response(); response != nil {
+			if err, ok := response.(error); ok && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 
+	return lastIndex, firstErr
+}
+
+// ------------------------------------------------------------
+// Forwarding writes from followers to the leader
+// ------------------------------------------------------------
+
+type forwardRequest struct {
+	Payloads [][]byte `json:"payloads"`
+}
+
+type forwardResponse struct {
+	Index uint64 `json:"index"`
+	Error string `json:"error,omitempty"`
+}
+
+var forwardClient = &http.Client{Timeout: 2 * ApplyTimeout}
+
+func (s *NBDDState) forward(payloads [][]byte) (uint64, error) {
+	leader, _ := s.raft.LeaderWithID()
+	if leader == "" {
+		return 0, errors.New("no leader elected")
+	}
+
+	host, _, err := net.SplitHostPort(string(leader))
+	if err != nil {
+		return 0, err
+	}
+
+	body, err := json.Marshal(forwardRequest{Payloads: payloads})
+	if err != nil {
+		return 0, err
+	}
+
+	url := "http://" + net.JoinHostPort(host, s.forwardPort) + "/apply"
+
+	resp, err := forwardClient.Post(url, "application/json", bytes.NewReader(body))
+	if err != nil {
+		return 0, fmt.Errorf("forward to leader: %w", err)
+	}
+	defer resp.Body.Close()
+
+	var result forwardResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return 0, fmt.Errorf("decode leader response: %w", err)
+	}
+
+	if result.Error != "" {
+		return 0, errors.New(result.Error)
+	}
+
+	return result.Index, nil
+}
+
+func (s *NBDDState) waitApplied(index uint64) error {
+	deadline := time.Now().Add(ApplyTimeout)
+
+	for s.raft.AppliedIndex() < index {
+		if time.Now().After(deadline) {
+			return errors.New("timed out waiting for local apply")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
 	return nil
+}
+
+// ForwardHandler serves writes forwarded by followers. Only the leader
+// can commit them; on any other node raft returns ErrNotLeader.
+func (s *NBDDState) ForwardHandler() http.Handler {
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("POST /apply", func(w http.ResponseWriter, r *http.Request) {
+		var req forwardRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		var result forwardResponse
+
+		index, err := s.applyLocal(req.Payloads)
+		if err != nil {
+			result.Error = err.Error()
+		}
+		result.Index = index
+
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(result)
+	})
+
+	return mux
 }
 
 // ------------------------------------------------------------
@@ -320,7 +463,7 @@ func (b *ReplBlocks) Sync() error {
 	if b.state.raft == nil {
 		return nil
 	}
-	return b.state.raft.Barrier(10 * time.Second).Error()
+	return b.state.apply(nil)
 }
 
 // SetSlice replaces blocks[start:end] with data.
@@ -378,35 +521,7 @@ func (b *ReplBlocks) SetSlice(
 		payloads = append(payloads, payload)
 	}
 
-	// Submit every chunk before waiting.
-	futures := make([]raft.ApplyFuture, 0, len(payloads))
-
-	for _, payload := range payloads {
-		futures = append(
-			futures,
-			b.state.raft.Apply(payload, 10*time.Second),
-		)
-	}
-
-	// Wait for all submitted chunks.
-	var firstErr error
-
-	for _, future := range futures {
-		if err := future.Error(); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
-
-		if response := future.Response(); response != nil {
-			if err, ok := response.(error); ok && firstErr == nil {
-				firstErr = err
-			}
-		}
-	}
-
-	return firstErr
+	return b.state.apply(payloads)
 }
 
 // ------------------------------------------------------------
