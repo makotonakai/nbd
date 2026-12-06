@@ -1,3 +1,5 @@
+# TODO: implement multi-pass in each server node
+
 x-server: &server
   build:
     context: .
